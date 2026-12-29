@@ -227,6 +227,84 @@ private function toDate(mixed $value): string
         return $exists > 0 ? $value : null;
     }
 
+    /**
+     * Read the legacy single-payment view from the shared payment table.
+     * The public API remains unchanged even though persistence is normalized.
+     */
+    private function invoicePaymentRow(string $invoiceId): ?array
+    {
+        return $this->db->table('sales_invoice_payments')
+            ->where('sales_invoice_id', $invoiceId)
+            ->orderBy('created_at', 'ASC')
+            ->orderBy('id', 'ASC')
+            ->get()
+            ->getRowArray();
+    }
+
+    /**
+     * Persist the existing single-payment request object as one row in the
+     * shared sales_invoice_payments table. The frontend contract is unchanged.
+     */
+    private function saveInvoicePayment(
+        string $invoiceId,
+        array $payment,
+        float $amount,
+        string $paymentDate
+    ): void {
+        $bank = trim((string) ($payment['bank'] ?? ''));
+        $sender = trim((string) ($payment['paymentSender'] ?? ''));
+        $reference = trim((string) ($payment['paymentReferenceNumber'] ?? ''));
+        $evidence = $payment['paymentEvidence'] ?? null;
+        $evidenceId = is_array($evidence)
+            ? $this->validAttachmentId($evidence['id'] ?? null)
+            : null;
+
+        // A blank payment object clears the invoice's editable payment record.
+        if ($bank === '') {
+            $this->db->table('sales_invoice_payments')
+                ->where('sales_invoice_id', $invoiceId)
+                ->delete();
+            return;
+        }
+
+        if ($amount <= 0) {
+            throw new \InvalidArgumentException(
+                'Invoice payment amount must be greater than zero.'
+            );
+        }
+
+        $existing = $this->invoicePaymentRow($invoiceId);
+        $now = date('Y-m-d H:i:s');
+
+        $values = [
+            'bank' => $bank,
+            'amount' => round($amount, 2),
+            'payment_reference_number' => $reference !== '' ? $reference : null,
+            'payment_evidence_attachment_id' => $evidenceId,
+            'payment_date' => $paymentDate,
+            'payment_sender' => $sender !== '' ? $sender : null,
+            'created_by' => $existing['created_by'] ?? $this->actorId(),
+            'updated_at' => $now,
+        ];
+
+        if ($existing) {
+            $this->db->table('sales_invoice_payments')
+                ->where('id', $existing['id'])
+                ->update($values);
+
+            // This legacy endpoint accepts one payment object. Do not leave
+            // duplicate rows behind when it edits that legacy single payment.
+            $this->db->table('sales_invoice_payments')
+                ->where('sales_invoice_id', $invoiceId)
+                ->where('id !=', $existing['id'])
+                ->delete();
+        } else {
+            $values['sales_invoice_id'] = $invoiceId;
+            $values['created_at'] = $now;
+            $this->db->table('sales_invoice_payments')->insert($values);
+        }
+    }
+
     /* -------------------------------------------------------------
      * Invoice numbering
      * ----------------------------------------------------------- */
@@ -401,9 +479,9 @@ private function calculate(
     $withholdingRate = $withholdingEnabled ? 0.03 : 0.0;
 
     $withholdingAmount = round(
-        $total * $withholdingRate,
-        2
-    );
+    $subtotal * $withholdingRate,
+    2
+);
 
     return [
         'orders' => $normalizedOrders,
@@ -560,6 +638,7 @@ private function calculate(
      * ----------------------------------------------------------- */
 
     
+
 private function loadInvoice(string $id): ?array
 {
     $invoice = $this->db->table('sales_invoices')
@@ -580,23 +659,48 @@ private function loadInvoice(string $id): ?array
     $orders = [];
 
     foreach ($lines as $line) {
+        /*
+         * Determine the order type from the database-generated
+         * order_type column.
+         *
+         * Fallback is included for compatibility if the generated
+         * column is not present in an existing database.
+         */
+        $orderType = $line['order_type']
+            ?? (
+                !empty($line['credit_contract_order_id'])
+                    ? 'CREDIT_CONTRACT'
+                    : (
+                        !empty($line['contract_order_id'])
+                            ? 'CONTRACT'
+                            : 'NORMAL'
+                    )
+            );
+
         $orders[] = [
             'id' => $line['id'],
             'orderNumber' => (int) $line['order_number'],
+            'orderType' => $orderType,
+
             'aggregate' => $line['aggregate'],
             'quantity' => (float) $line['quantity'],
             'unit' => $line['unit'] ?: 'm³',
             'unitPrice' => (float) $line['unit_price'],
             'lineTotalExclVat' =>
                 (float) $line['line_total_excl_vat'],
+
             'royaltyOrderNumber' =>
                 (int) $line['royalty_order_number'],
+
             'royaltyInvoiceNumber' =>
                 $line['royalty_invoice_number'],
+
             'contractOrderId' =>
                 $line['contract_order_id'] ?? null,
+
             'creditContractOrderId' =>
                 $line['credit_contract_order_id'] ?? null,
+
             'orderDate' => $line['order_date'],
         ];
     }
@@ -604,6 +708,7 @@ private function loadInvoice(string $id): ?array
     return [
         'id' => $invoice['id'],
         'invoiceNumber' => $invoice['invoice_number'],
+
         'date' => $this->toMilliseconds(
             $invoice['invoice_date']
         ),
@@ -617,7 +722,7 @@ private function loadInvoice(string $id): ?array
 
         // Standard contract relationship ONLY.
         'contractId' => $invoice['contract_id'] ?? null,
-        'isContract' => (bool)($invoice['is_contract'] ?? false),
+        'isContract' => (bool) ($invoice['is_contract'] ?? false),
 
         // Credit contract relationship ONLY.
         'creditContractId' =>
@@ -628,29 +733,43 @@ private function loadInvoice(string $id): ?array
         'financialSummary' => [
             'subtotalExclVat' =>
                 (float) $invoice['subtotal_excl_vat'],
-            'totalVat' => (float) $invoice['total_vat'],
+
+            'totalVat' =>
+                (float) $invoice['total_vat'],
+
             'totalPriceInclVat' =>
                 (float) $invoice['total_price_incl_vat'],
+
             'withholdingEnabled' => $this->boolValue(
                 $invoice['withholding_enabled'] ?? false
             ),
+
             'withholdingRate' =>
                 (float) $invoice['withholding_rate'],
+
             'withholdingAmount' =>
                 (float) $invoice['withholding_amount'],
+
             'netAmountAfterWithholding' =>
                 (float) $invoice['net_amount_after_withholding'],
         ],
 
-        'payment' => [
-            'bank' => $invoice['bank'],
-            'paymentSender' => $invoice['payment_sender'],
-            'paymentReferenceNumber' =>
-                $invoice['payment_reference_number'],
-            'paymentEvidence' => $this->loadAttachment(
-                $invoice['payment_evidence_attachment_id'] ?? null
-            ),
-        ],
+        'payment' => (function () use ($invoice, $id) {
+            $payment = $this->invoicePaymentRow($id);
+
+            // Legacy fallback keeps older rows readable during deployment
+            // and protects invoices created before the payment-table rollout.
+            return [
+                'bank' => $payment['bank'] ?? ($invoice['bank'] ?? null),
+                'paymentSender' => $payment['payment_sender'] ?? ($invoice['payment_sender'] ?? null),
+                'paymentReferenceNumber' => $payment['payment_reference_number']
+                    ?? ($invoice['payment_reference_number'] ?? null),
+                'paymentEvidence' => $this->loadAttachment(
+                    $payment['payment_evidence_attachment_id']
+                        ?? ($invoice['payment_evidence_attachment_id'] ?? null)
+                ),
+            ];
+        })(),
 
         'withholdingEvidence' => $this->loadAttachment(
             $invoice['withholding_evidence_attachment_id'] ?? null
@@ -663,21 +782,27 @@ private function loadInvoice(string $id): ?array
         'createdAt' => $this->toMilliseconds(
             $invoice['created_at']
         ),
+
         'updatedAt' => $this->toMilliseconds(
             $invoice['updated_at']
         ),
+
         'submittedAt' => $this->toMilliseconds(
             $invoice['submitted_at']
         ),
+
         'financeReviewedAt' => $this->toMilliseconds(
             $invoice['finance_reviewed_at']
         ),
+
         'approvedAt' => $this->toMilliseconds(
             $invoice['approved_at']
         ),
+
         'rejectedAt' => $this->toMilliseconds(
             $invoice['rejected_at']
         ),
+
         'paymentConfirmedAt' => $this->toMilliseconds(
             $invoice['payment_confirmed_at']
         ),
@@ -688,6 +813,7 @@ private function loadInvoice(string $id): ?array
         'paymentConfirmedBy' => $invoice['payment_confirmed_by'],
     ];
 }
+
 
 
     /* -------------------------------------------------------------
@@ -914,12 +1040,6 @@ private function loadInvoice(string $id): ?array
                 $financial['withholdingAmount'],
             'net_amount_after_withholding' =>
                 $financial['netAmountAfterWithholding'],
-            'bank' => $payment['bank'] ?? null,
-            'payment_sender' => $payment['paymentSender'] ?? null,
-            'payment_reference_number' =>
-                $payment['paymentReferenceNumber'] ?? null,
-            'payment_evidence_attachment_id' =>
-                $paymentEvidenceId,
             'withholding_evidence_attachment_id' =>
                 $withholdingEvidenceId,
             'remark' => $input['remark'] ?? null,
@@ -950,6 +1070,13 @@ private function loadInvoice(string $id): ?array
                 ->where('invoice_id', $id)
                 ->delete();
         }
+
+        $this->saveInvoicePayment(
+            $id,
+            $payment,
+            $financial['netAmountAfterWithholding'],
+            $this->toDate($input['date'] ?? date('Y-m-d'))
+        );
 
         $this->insertLines(
             $id,
@@ -1161,165 +1288,235 @@ private function loadInvoice(string $id): ?array
      * Status transitions
      * ----------------------------------------------------------- */
 
-    private function changeStatus(
-        string $id,
-        array $allowedStatuses,
-        string $newStatus,
-        array $extra = []
-    ) {
-        if ($response = $this->authenticate()) {
-            return $response;
+    
+
+private function changeStatus(
+    string $id,
+    array $allowedStatuses,
+    string $newStatus,
+    array $extra = []
+) {
+    if ($response = $this->authenticate()) {
+        return $response;
+    }
+
+    $invoice = $this->db->table('sales_invoices')
+        ->where('id', $id)
+        ->get()
+        ->getRowArray();
+
+    if (!$invoice) {
+        return $this->failNotFound('Invoice not found.');
+    }
+
+    if (!in_array($invoice['status'], $allowedStatuses, true)) {
+        return $this->fail(
+            'This action is not allowed for the current invoice status.',
+            409
+        );
+    }
+
+    if ($newStatus === 'PENDING_FINANCE_REVIEW') {
+        $errors = [];
+
+        if (trim((string) $invoice['customer_name_snapshot']) === '') {
+            $errors[] = 'Customer name is required.';
         }
 
-        $invoice = $this->db->table('sales_invoices')
+        if (trim((string) $invoice['customer_tin_snapshot']) === '') {
+            $errors[] = 'Customer TIN is required.';
+        }
+
+        if (trim((string) $invoice['fs_no']) === '') {
+            $errors[] = 'FS No is required.';
+        }
+
+        $paymentRecord = $this->invoicePaymentRow($id);
+
+        $paymentBank = $paymentRecord['bank']
+            ?? ($invoice['bank'] ?? null);
+
+        $paymentSender = $paymentRecord['payment_sender']
+            ?? ($invoice['payment_sender'] ?? null);
+
+        $paymentEvidenceId = $paymentRecord['payment_evidence_attachment_id']
+            ?? ($invoice['payment_evidence_attachment_id'] ?? null);
+
+        if (empty($paymentBank)) {
+            $errors[] = 'Bank is required.';
+        }
+
+        if (empty($paymentSender)) {
+            $errors[] = 'Payment sender is required.';
+        }
+
+        /*
+         * Payment reference number is OPTIONAL.
+         * Do not add a validation error when it is empty.
+         */
+
+        if (empty($paymentEvidenceId)) {
+            $errors[] = 'Payment evidence must be uploaded before submission.';
+        }
+
+        if (
+            $this->boolValue($invoice['withholding_enabled'] ?? false) &&
+            empty($invoice['withholding_evidence_attachment_id'])
+        ) {
+            $errors[] = 'Withholding evidence must be uploaded.';
+        }
+
+        $lineCount = $this->db->table('sales_invoice_lines')
+            ->where('invoice_id', $id)
+            ->countAllResults();
+
+        if ($lineCount < 1) {
+            $errors[] = 'At least one order is required.';
+        }
+
+        if ($errors !== []) {
+            return $this->failValidationErrors($errors);
+        }
+    }
+
+    $now = date('Y-m-d H:i:s');
+    $actorId = $this->actorId();
+
+    $changes = array_merge([
+        'status' => $newStatus,
+        'updated_at' => $now,
+        'version' => ((int) ($invoice['version'] ?? 1)) + 1,
+    ], $extra);
+
+    if ($newStatus === 'PENDING_FINANCE_REVIEW') {
+        $changes['submitted_by'] = $actorId;
+        $changes['submitted_at'] = $now;
+        $changes['rejection_reason'] = null;
+    } elseif ($newStatus === 'FINANCE_APPROVED') {
+        $changes['finance_reviewed_at'] = $now;
+        $changes['approved_at'] = $now;
+        $changes['approved_by'] = $actorId;
+    } elseif ($newStatus === 'REJECTED') {
+        $changes['finance_reviewed_at'] = $now;
+        $changes['rejected_at'] = $now;
+    } elseif ($newStatus === 'PAYMENT_CONFIRMED') {
+        $changes['payment_confirmed_at'] = $now;
+        $changes['payment_confirmed_by'] = $actorId;
+    }
+
+    $this->db->transBegin();
+
+    try {
+        $builder = $this->db->table('sales_invoices')
             ->where('id', $id)
-            ->get()
-            ->getRowArray();
+            ->whereIn('status', $allowedStatuses);
 
-        if (!$invoice) {
-            return $this->failNotFound('Invoice not found.');
-        }
+        $builder->update($changes);
 
-        if (!in_array($invoice['status'], $allowedStatuses, true)) {
-            return $this->fail(
-                'This action is not allowed for the current invoice status.',
-                409
+        if ($this->db->affectedRows() !== 1) {
+            throw new \DomainException(
+                'The invoice status changed concurrently. Refresh and try again.'
             );
         }
 
-        if ($newStatus === 'PENDING_FINANCE_REVIEW') {
-            $errors = [];
-
-            if (trim((string) $invoice['customer_name_snapshot']) === '') {
-                $errors[] = 'Customer name is required.';
-            }
-
-            if (trim((string) $invoice['customer_tin_snapshot']) === '') {
-                $errors[] = 'Customer TIN is required.';
-            }
-
-            if (trim((string) $invoice['fs_no']) === '') {
-                $errors[] = 'FS No is required.';
-            }
-
-            if (empty($invoice['bank'])) {
-                $errors[] = 'Bank is required.';
-            }
-
-            if (empty($invoice['payment_sender'])) {
-                $errors[] = 'Payment sender is required.';
-            }
-
-            if (empty($invoice['payment_reference_number'])) {
-                $errors[] = 'Payment reference is required.';
-            }
-
-            if (empty($invoice['payment_evidence_attachment_id'])) {
-                $errors[] = 'Payment evidence must be uploaded before submission.';
-            }
-
-            if (
-                $this->boolValue($invoice['withholding_enabled'] ?? false) &&
-                empty($invoice['withholding_evidence_attachment_id'])
-            ) {
-                $errors[] = 'Withholding evidence must be uploaded.';
-            }
-
-            $lineCount = $this->db->table('sales_invoice_lines')
+        // Synchronize linked standard contract orders.
+        if (
+            !empty($invoice['contract_id']) &&
+            !empty($invoice['is_contract'])
+        ) {
+            $lines = $this->db->table('sales_invoice_lines')
                 ->where('invoice_id', $id)
-                ->countAllResults();
+                ->where('contract_order_id IS NOT NULL', null, false)
+                ->get()
+                ->getResultArray();
 
-            if ($lineCount < 1) {
-                $errors[] = 'At least one order is required.';
-            }
+            foreach ($lines as $line) {
+                $order = $this->db->query(
+                    'SELECT * FROM contract_orders WHERE id = ? FOR UPDATE',
+                    [$line['contract_order_id']]
+                )->getRowArray();
 
-            if ($errors !== []) {
-                return $this->failValidationErrors($errors);
-            }
-        }
-
-        $now = date('Y-m-d H:i:s');
-        $actorId = $this->actorId();
-
-        $changes = array_merge([
-            'status' => $newStatus,
-            'updated_at' => $now,
-            'version' => ((int) ($invoice['version'] ?? 1)) + 1,
-        ], $extra);
-
-        // Set audit values only after successful authentication.
-        if ($newStatus === 'PENDING_FINANCE_REVIEW') {
-            $changes['submitted_by'] = $actorId;
-            $changes['submitted_at'] = $now;
-            $changes['rejection_reason'] = null;
-        } elseif ($newStatus === 'FINANCE_APPROVED') {
-            $changes['finance_reviewed_at'] = $now;
-            $changes['approved_at'] = $now;
-            $changes['approved_by'] = $actorId;
-        } elseif ($newStatus === 'REJECTED') {
-            $changes['finance_reviewed_at'] = $now;
-            $changes['rejected_at'] = $now;
-        } elseif ($newStatus === 'PAYMENT_CONFIRMED') {
-            $changes['payment_confirmed_at'] = $now;
-            $changes['payment_confirmed_by'] = $actorId;
-        }
-
-        // Update invoice and linked contract order in one transaction.
-        $this->db->transBegin();
-        try {
-            $builder = $this->db->table('sales_invoices')
-                ->where('id', $id)
-                ->whereIn('status', $allowedStatuses);
-            $builder->update($changes);
-            if ($this->db->affectedRows() !== 1) {
-                throw new \DomainException('The invoice status changed concurrently. Refresh and try again.');
-            }
-
-            if (!empty($invoice['contract_id']) && !empty($invoice['is_contract'])) {
-                $lines = $this->db->table('sales_invoice_lines')
-                    ->where('invoice_id', $id)
-                    ->where('contract_order_id IS NOT NULL', null, false)
-                    ->get()->getResultArray();
-                foreach ($lines as $line) {
-                    $order = $this->db->query('SELECT * FROM contract_orders WHERE id = ? FOR UPDATE', [$line['contract_order_id']])->getRowArray();
-                    if (!$order || (string) $order['contract_id'] !== (string) $invoice['contract_id']) {
-                        throw new \RuntimeException('The invoice contains an invalid linked contract order.');
-                    }
-                    if ($newStatus === 'FINANCE_APPROVED') {
-                        if (strtoupper((string) $order['status']) !== 'PENDING') {
-                            throw new \DomainException('Only pending contract orders can be approved.');
-                        }
-                        $this->db->table('contract_orders')->where('id', $order['id'])->update([
-                            'status' => 'COMPLETED', 'completed_by' => $actorId,
-                            'completed_at' => $now, 'updated_at' => $now,
-                        ]);
-                    } elseif ($newStatus === 'PAYMENT_CONFIRMED') {
-                        if (strtoupper((string) $order['status']) !== 'COMPLETED') {
-                            throw new \DomainException('Only approved contract orders can have payment confirmed.');
-                        }
-                        $this->db->table('contract_orders')->where('id', $order['id'])->update([
-                            'status' => 'PAYMENT_CONFIRMED', 'updated_at' => $now,
-                        ]);
-                    }
-                    // Rejection intentionally leaves the order PENDING so it can be edited and resubmitted.
+                if (
+                    !$order ||
+                    (string) $order['contract_id'] !==
+                    (string) $invoice['contract_id']
+                ) {
+                    throw new \RuntimeException(
+                        'The invoice contains an invalid linked contract order.'
+                    );
                 }
-            }
 
-            if ($this->db->transStatus() === false) throw new \RuntimeException('Database transaction failed.');
-            $this->db->transCommit();
-        } catch (Throwable $e) {
-            $this->db->transRollback();
-            if ($e instanceof \DomainException) return $this->fail($e->getMessage(), 409);
-            log_message('error', 'Sales invoice status transition failed: ' . $e->getMessage());
-            return $this->failServerError('Unable to update invoice status and synchronize its contract order.');
+                if ($newStatus === 'FINANCE_APPROVED') {
+                    if (strtoupper((string) $order['status']) !== 'PENDING') {
+                        throw new \DomainException(
+                            'Only pending contract orders can be approved.'
+                        );
+                    }
+
+                    $this->db->table('contract_orders')
+                        ->where('id', $order['id'])
+                        ->update([
+                            'status' => 'COMPLETED',
+                            'completed_by' => $actorId,
+                            'completed_at' => $now,
+                            'updated_at' => $now,
+                        ]);
+                } elseif ($newStatus === 'PAYMENT_CONFIRMED') {
+                    if (!in_array(
+                        strtoupper((string) $order['status']),
+                        ['PENDING', 'COMPLETED'],
+                        true
+                    )) {
+                        throw new \DomainException(
+                            'This contract order cannot have payment confirmed in its current status.'
+                        );
+                    }
+
+                    $this->db->table('contract_orders')
+                        ->where('id', $order['id'])
+                        ->update([
+                            'status' => 'PAYMENT_CONFIRMED',
+                            'updated_at' => $now,
+                        ]);
+                }
+
+                // Rejection intentionally leaves the order PENDING.
+            }
         }
 
-        return $this->respond([
-            'success' => true,
-            'message' => 'Invoice status updated.',
-            'data' => $this->loadInvoice($id),
-        ]);
+        if ($this->db->transStatus() === false) {
+            throw new \RuntimeException(
+                'Database transaction failed.'
+            );
+        }
+
+        $this->db->transCommit();
+
+    } catch (Throwable $e) {
+        $this->db->transRollback();
+
+        if ($e instanceof \DomainException) {
+            return $this->fail($e->getMessage(), 409);
+        }
+
+        log_message(
+            'error',
+            'Sales invoice status transition failed: ' . $e->getMessage()
+        );
+
+        return $this->failServerError(
+            'Unable to update invoice status and synchronize its contract order.'
+        );
     }
+
+    return $this->respond([
+        'success' => true,
+        'message' => 'Invoice status updated.',
+        'data' => $this->loadInvoice($id),
+    ]);
+}
+
+
 
     public function submit($id = null)
     {
@@ -1367,14 +1564,19 @@ private function loadInvoice(string $id): ?array
         );
     }
 
-    public function confirmPayment($id = null)
-    {
-        return $this->changeStatus(
-            (string) $id,
-            ['FINANCE_APPROVED'],
-            'PAYMENT_CONFIRMED'
-        );
-    }
+    
+public function confirmPayment($id = null)
+{
+    return $this->changeStatus(
+        (string) $id,
+        [
+            'PENDING_FINANCE_REVIEW',
+            'FINANCE_APPROVED',
+        ],
+        'PAYMENT_CONFIRMED'
+    );
+}
+
 
     public function uploadAttachment(): ResponseInterface
     {
