@@ -123,7 +123,14 @@ class FinanceReportController extends ResourceController
      * GET /api/finance/reports/sales
      *
      * Fetch sales invoice lines within the selected invoice_date interval.
-     * Each returned record represents one aggregate/order line, not one invoice.
+     *
+     * Each returned record represents one aggregate/order line.
+     *
+     * Withholding is stored at invoice level and allocated to each line
+     * according to that line's share of the invoice subtotal excluding VAT.
+     *
+     * Net pay per line:
+     * Line total including VAT - allocated withholding.
      */
     public function sales(): ResponseInterface
     {
@@ -141,13 +148,6 @@ class FinanceReportController extends ResourceController
             $startDate = $dateRange['start_date'];
             $endDate = $dateRange['end_date'];
 
-            /*
-             * WHT is stored at invoice level. Allocate it to each invoice line
-             * according to that line's share of the invoice subtotal.
-             *
-             * sales_invoice_lines.aggregate is the aggregate type text.
-             * It is returned directly as aggregate_type.
-             */
             $sql = "
                 WITH invoice_lines AS (
                     SELECT
@@ -156,60 +156,146 @@ class FinanceReportController extends ResourceController
                         sil.aggregate,
                         sil.quantity,
                         sil.unit,
-                        COALESCE(sil.line_total_excl_vat, 0) AS line_subtotal_excl_vat,
+
+                        COALESCE(
+                            sil.line_total_excl_vat,
+                            0
+                        ) AS line_subtotal_excl_vat,
+
                         si.invoice_number,
                         si.invoice_date,
                         si.status,
+
                         COALESCE(si.vat_rate, 0) AS vat_rate,
-                        COALESCE(si.withholding_amount, 0) AS invoice_withholding_amount,
-                        SUM(COALESCE(sil.line_total_excl_vat, 0))
-                            OVER (PARTITION BY sil.invoice_id) AS invoice_subtotal_excl_vat
+
+                        COALESCE(
+                            si.withholding_amount,
+                            0
+                        ) AS invoice_withholding_amount,
+
+                        SUM(
+                            COALESCE(sil.line_total_excl_vat, 0)
+                        ) OVER (
+                            PARTITION BY sil.invoice_id
+                        ) AS invoice_subtotal_excl_vat
+
                     FROM sales_invoice_lines sil
+
                     INNER JOIN sales_invoices si
                         ON si.id = sil.invoice_id
+
                     WHERE si.invoice_date >= ?
                       AND si.invoice_date <= ?
+                ),
+
+                calculated_lines AS (
+                    SELECT
+                        id,
+                        invoice_id,
+                        invoice_number,
+                        invoice_date,
+                        status,
+
+                        COALESCE(
+                            NULLIF(TRIM(aggregate), ''),
+                            'Unspecified'
+                        ) AS aggregate_type,
+
+                        COALESCE(quantity, 0) AS quantity,
+                        COALESCE(unit, 'm3') AS unit,
+
+                        line_subtotal_excl_vat AS subtotal_excl_vat,
+
+                        line_subtotal_excl_vat * vat_rate AS total_vat,
+
+                        line_subtotal_excl_vat
+                            + (
+                                line_subtotal_excl_vat * vat_rate
+                            ) AS total_price_incl_vat,
+
+                        CASE
+                            WHEN invoice_subtotal_excl_vat > 0 THEN
+                                invoice_withholding_amount
+                                * line_subtotal_excl_vat
+                                / invoice_subtotal_excl_vat
+                            ELSE 0
+                        END AS withholding_amount
+
+                    FROM invoice_lines
                 )
+
                 SELECT
                     id,
                     invoice_id,
                     invoice_number,
                     invoice_date,
                     status,
-                    COALESCE(NULLIF(TRIM(aggregate), ''), 'Unspecified') AS aggregate_type,
-                    COALESCE(quantity, 0) AS quantity,
-                    COALESCE(unit, 'm3') AS unit,
-                    line_subtotal_excl_vat AS subtotal_excl_vat,
-                    line_subtotal_excl_vat * vat_rate AS total_vat,
-                    line_subtotal_excl_vat
-                        + (line_subtotal_excl_vat * vat_rate) AS total_price_incl_vat,
-                    CASE
-                        WHEN invoice_subtotal_excl_vat > 0 THEN
-                            invoice_withholding_amount
-                            * line_subtotal_excl_vat
-                            / invoice_subtotal_excl_vat
-                        ELSE 0
-                    END AS withholding_amount
-                FROM invoice_lines
-                ORDER BY invoice_date ASC, invoice_number ASC, id ASC
+                    aggregate_type,
+                    quantity,
+                    unit,
+
+                    subtotal_excl_vat,
+                    total_vat,
+                    total_price_incl_vat,
+
+                    withholding_amount,
+
+                    (
+                        total_price_incl_vat - withholding_amount
+                    ) AS net_pay
+
+                FROM calculated_lines
+
+                ORDER BY
+                    invoice_date ASC,
+                    invoice_number ASC,
+                    id ASC
             ";
 
-            $records = $this->db->query($sql, [$startDate, $endDate])->getResultArray();
+            $records = $this->db
+                ->query($sql, [$startDate, $endDate])
+                ->getResultArray();
 
-            $summary = $this->db->query(
-                "
-                SELECT
-                    COUNT(*) AS record_count,
-                    COALESCE(SUM(line_subtotal_excl_vat), 0) AS subtotal_excl_vat,
-                    COALESCE(SUM(line_vat), 0) AS total_vat,
-                    COALESCE(SUM(line_total), 0) AS total_price_incl_vat,
-                    COALESCE(SUM(line_withholding), 0) AS withholding_amount
-                FROM (
+            /*
+             * Calculate the overall sales summary.
+             *
+             * The invoice withholding is allocated across ALL invoice lines,
+             * not only the lines inside the selected date range. This keeps
+             * the allocation consistent with the individual sales report.
+             */
+            $summarySql = "
+                WITH invoice_totals AS (
                     SELECT
-                        COALESCE(sil.line_total_excl_vat, 0) AS line_subtotal_excl_vat,
-                        COALESCE(sil.line_total_excl_vat, 0) * COALESCE(si.vat_rate, 0) AS line_vat,
-                        COALESCE(sil.line_total_excl_vat, 0)
-                            * (1 + COALESCE(si.vat_rate, 0)) AS line_total,
+                        invoice_id,
+
+                        SUM(
+                            COALESCE(line_total_excl_vat, 0)
+                        ) AS invoice_subtotal_excl_vat
+
+                    FROM sales_invoice_lines
+
+                    GROUP BY invoice_id
+                ),
+
+                report_lines AS (
+                    SELECT
+                        COALESCE(
+                            sil.line_total_excl_vat,
+                            0
+                        ) AS line_subtotal_excl_vat,
+
+                        COALESCE(
+                            sil.line_total_excl_vat,
+                            0
+                        ) * COALESCE(si.vat_rate, 0) AS line_vat,
+
+                        COALESCE(
+                            sil.line_total_excl_vat,
+                            0
+                        ) * (
+                            1 + COALESCE(si.vat_rate, 0)
+                        ) AS line_total,
+
                         CASE
                             WHEN invoice_totals.invoice_subtotal_excl_vat > 0 THEN
                                 COALESCE(si.withholding_amount, 0)
@@ -217,44 +303,93 @@ class FinanceReportController extends ResourceController
                                 / invoice_totals.invoice_subtotal_excl_vat
                             ELSE 0
                         END AS line_withholding
+
                     FROM sales_invoice_lines sil
+
                     INNER JOIN sales_invoices si
                         ON si.id = sil.invoice_id
-                    INNER JOIN (
-                        SELECT
-                            invoice_id,
-                            SUM(COALESCE(line_total_excl_vat, 0)) AS invoice_subtotal_excl_vat
-                        FROM sales_invoice_lines
-                        GROUP BY invoice_id
-                    ) invoice_totals
+
+                    INNER JOIN invoice_totals
                         ON invoice_totals.invoice_id = sil.invoice_id
+
                     WHERE si.invoice_date >= ?
                       AND si.invoice_date <= ?
-                ) report_lines
-                ",
-                [$startDate, $endDate]
-            )->getRowArray();
+                )
+
+                SELECT
+                    COUNT(*) AS record_count,
+
+                    COALESCE(
+                        SUM(line_subtotal_excl_vat),
+                        0
+                    ) AS subtotal_excl_vat,
+
+                    COALESCE(
+                        SUM(line_vat),
+                        0
+                    ) AS total_vat,
+
+                    COALESCE(
+                        SUM(line_total),
+                        0
+                    ) AS total_price_incl_vat,
+
+                    COALESCE(
+                        SUM(line_withholding),
+                        0
+                    ) AS withholding_amount,
+
+                    COALESCE(
+                        SUM(line_total - line_withholding),
+                        0
+                    ) AS net_pay
+
+                FROM report_lines
+            ";
+
+            $summary = $this->db
+                ->query($summarySql, [$startDate, $endDate])
+                ->getRowArray();
 
             return $this->respond([
                 'success' => true,
                 'message' => 'Sales report retrieved successfully.',
+
                 'data' => [
                     'period' => [
                         'start_date' => $startDate,
                         'end_date' => $endDate,
                     ],
+
                     'records' => $records,
+
                     'summary' => [
-                        'record_count' => (int) ($summary['record_count'] ?? 0),
-                        'subtotal_excl_vat' => $summary['subtotal_excl_vat'] ?? '0',
-                        'total_vat' => $summary['total_vat'] ?? '0',
-                        'total_price_incl_vat' => $summary['total_price_incl_vat'] ?? '0',
-                        'withholding_amount' => $summary['withholding_amount'] ?? '0',
+                        'record_count' => (int) (
+                            $summary['record_count'] ?? 0
+                        ),
+
+                        'subtotal_excl_vat' =>
+                            $summary['subtotal_excl_vat'] ?? '0',
+
+                        'total_vat' =>
+                            $summary['total_vat'] ?? '0',
+
+                        'total_price_incl_vat' =>
+                            $summary['total_price_incl_vat'] ?? '0',
+
+                        'withholding_amount' =>
+                            $summary['withholding_amount'] ?? '0',
+
+                        'net_pay' =>
+                            $summary['net_pay'] ?? '0',
                     ],
                 ],
             ]);
         } catch (\Throwable $e) {
-            log_message('error', 'Finance sales report error: ' . $e->getMessage());
+            log_message(
+                'error',
+                'Finance sales report error: ' . $e->getMessage()
+            );
 
             return $this->failServerError(
                 'Unable to retrieve the sales report.'
@@ -266,6 +401,19 @@ class FinanceReportController extends ResourceController
      * GET /api/finance/reports/expenses
      *
      * Fetch expenses within the selected expense_date interval.
+     *
+     * IMPORTANT:
+     * Do not depend on expenses.total_transferred being populated.
+     *
+     * FinanceExpensesController currently calculates totalTransferred
+     * for its frontend response but does not persist that value in the
+     * total_transferred database column.
+     *
+     * Therefore this report calculates it directly:
+     *
+     * Total Transferred = Total Amount - WHT Amount
+     *
+     * Total Amount is the expense amount including VAT and before WHT.
      */
     public function expenses(): ResponseInterface
     {
@@ -283,98 +431,187 @@ class FinanceReportController extends ResourceController
             $startDate = $dateRange['start_date'];
             $endDate = $dateRange['end_date'];
 
-            $fields = [
-                'id',
-                'expense_number',
-                'expense_date',
-                // Actual expense type/name; expense_category is a separate classification.
-                'expense_type',
-                'description',
-                'supplier_name',
-                'supplier_tin',
-                'amount_excl_vat',
-                'vat_enabled',
-                'vat_rate',
-                'vat_amount',
-                'wht_enabled',
-                'wht_rate',
-                'wht_amount',
-                'total_amount',
-                'status',
-                'submitted_by',
-                'submitted_at',
-                'reviewed_by',
-                'reviewed_at',
-                'rejection_reason',
-                'paid_at',
-                'paid_by',
-                'attachment_id',
-                'created_by',
-                'created_at',
-                'updated_at',
-                'version',
-                'expense_source',
-                'bank',
-                'payment_reference',
-                'payment_party',
-                'remark',
-                'wht_attachment_id',
-                'review_status',
-                'expense_category',
-                'total_transferred',
-                'invoice_attachment_id',
-                'approved_by',
-                'approved_at',
-                'rejected_at',
-            ];
+            /*
+             * Calculate total_transferred in SQL for every expense.
+             *
+             * COALESCE protects against NULL values.
+             * ROUND ensures the returned monetary amount has two decimals.
+             */
+            $recordsSql = "
+                SELECT
+                    id,
+                    expense_number,
+                    expense_date,
 
-            $records = $this->db->table('expenses')
-                ->select($fields)
-                ->where('expense_date >=', $startDate)
-                ->where('expense_date <=', $endDate)
-                ->orderBy('expense_date', 'ASC')
-                ->orderBy('expense_number', 'ASC')
-                ->get()
+                    expense_type,
+                    description,
+
+                    supplier_name,
+                    supplier_tin,
+
+                    COALESCE(amount_excl_vat, 0) AS amount_excl_vat,
+
+                    COALESCE(vat_enabled, FALSE) AS vat_enabled,
+                    COALESCE(vat_rate, 0) AS vat_rate,
+                    COALESCE(vat_amount, 0) AS vat_amount,
+
+                    COALESCE(wht_enabled, FALSE) AS wht_enabled,
+                    COALESCE(wht_rate, 0) AS wht_rate,
+                    COALESCE(wht_amount, 0) AS wht_amount,
+
+                    COALESCE(total_amount, 0) AS total_amount,
+
+                    ROUND(
+                        (
+                            COALESCE(total_amount, 0)
+                            - COALESCE(wht_amount, 0)
+                        )::numeric,
+                        2
+                    ) AS total_transferred,
+
+                    status,
+
+                    submitted_by,
+                    submitted_at,
+
+                    reviewed_by,
+                    reviewed_at,
+
+                    rejection_reason,
+
+                    paid_at,
+                    paid_by,
+
+                    attachment_id,
+
+                    created_by,
+                    created_at,
+                    updated_at,
+
+                    version,
+
+                    expense_source,
+                    bank,
+                    payment_reference,
+                    payment_party,
+
+                    remark,
+
+                    wht_attachment_id,
+                    review_status,
+                    expense_category,
+
+                    invoice_attachment_id,
+
+                    approved_by,
+                    approved_at,
+                    rejected_at
+
+                FROM expenses
+
+                WHERE expense_date >= ?
+                  AND expense_date <= ?
+
+                ORDER BY
+                    expense_date ASC,
+                    expense_number ASC
+            ";
+
+            $records = $this->db
+                ->query($recordsSql, [$startDate, $endDate])
                 ->getResultArray();
 
-            $summary = $this->db->table('expenses')
-                ->select(
-                    "
+            /*
+             * Calculate report totals from the same formula used for
+             * each expense record.
+             *
+             * This intentionally does not SUM(total_transferred), because
+             * existing database records may contain zero in that column.
+             */
+            $summarySql = "
+                SELECT
                     COUNT(*) AS record_count,
-                    COALESCE(SUM(amount_excl_vat), 0) AS amount_excl_vat,
-                    COALESCE(SUM(vat_amount), 0) AS vat_amount,
-                    COALESCE(SUM(wht_amount), 0) AS wht_amount,
-                    COALESCE(SUM(total_amount), 0) AS total_amount,
-                    COALESCE(SUM(total_transferred), 0) AS total_transferred
-                    ",
-                    false
-                )
-                ->where('expense_date >=', $startDate)
-                ->where('expense_date <=', $endDate)
-                ->get()
+
+                    COALESCE(
+                        SUM(COALESCE(amount_excl_vat, 0)),
+                        0
+                    ) AS amount_excl_vat,
+
+                    COALESCE(
+                        SUM(COALESCE(vat_amount, 0)),
+                        0
+                    ) AS vat_amount,
+
+                    COALESCE(
+                        SUM(COALESCE(wht_amount, 0)),
+                        0
+                    ) AS wht_amount,
+
+                    COALESCE(
+                        SUM(COALESCE(total_amount, 0)),
+                        0
+                    ) AS total_amount,
+
+                    ROUND(
+                        COALESCE(
+                            SUM(
+                                COALESCE(total_amount, 0)
+                                - COALESCE(wht_amount, 0)
+                            ),
+                            0
+                        )::numeric,
+                        2
+                    ) AS total_transferred
+
+                FROM expenses
+
+                WHERE expense_date >= ?
+                  AND expense_date <= ?
+            ";
+
+            $summary = $this->db
+                ->query($summarySql, [$startDate, $endDate])
                 ->getRowArray();
 
             return $this->respond([
                 'success' => true,
                 'message' => 'Expenses report retrieved successfully.',
+
                 'data' => [
                     'period' => [
                         'start_date' => $startDate,
                         'end_date' => $endDate,
                     ],
+
                     'records' => $records,
+
                     'summary' => [
-                        'record_count' => (int) ($summary['record_count'] ?? 0),
-                        'amount_excl_vat' => $summary['amount_excl_vat'] ?? '0',
-                        'vat_amount' => $summary['vat_amount'] ?? '0',
-                        'wht_amount' => $summary['wht_amount'] ?? '0',
-                        'total_amount' => $summary['total_amount'] ?? '0',
-                        'total_transferred' => $summary['total_transferred'] ?? '0',
+                        'record_count' => (int) (
+                            $summary['record_count'] ?? 0
+                        ),
+
+                        'amount_excl_vat' =>
+                            $summary['amount_excl_vat'] ?? '0',
+
+                        'vat_amount' =>
+                            $summary['vat_amount'] ?? '0',
+
+                        'wht_amount' =>
+                            $summary['wht_amount'] ?? '0',
+
+                        'total_amount' =>
+                            $summary['total_amount'] ?? '0',
+
+                        'total_transferred' =>
+                            $summary['total_transferred'] ?? '0',
                     ],
                 ],
             ]);
         } catch (\Throwable $e) {
-            log_message('error', 'Finance expenses report error: ' . $e->getMessage());
+            log_message(
+                'error',
+                'Finance expenses report error: ' . $e->getMessage()
+            );
 
             return $this->failServerError(
                 'Unable to retrieve the expenses report.'
