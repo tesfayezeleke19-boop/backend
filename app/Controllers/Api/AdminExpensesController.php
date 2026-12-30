@@ -447,11 +447,11 @@ class AdminExpensesController extends BaseController
         }
 
         /*
-         * WHT is calculated on the amount including VAT.
-         */
-        $wht = $whtEnabled
-            ? round(($base + $vat) * $whtRate, 2)
-            : 0.00;
+ * WHT is calculated only on the amount before VAT.
+ */
+$wht = $whtEnabled
+    ? round($base * $whtRate, 2)
+    : 0.00;
 
         /*
          * Total expense amount includes VAT.
@@ -986,88 +986,136 @@ class AdminExpensesController extends BaseController
     }
 
     /** POST /api/admin/expenses/{id}/submit */
-    public function submit($id = null): ResponseInterface
-    {
-        if (!$id) {
-            return $this->fail('Expense ID is required.', 400);
-        }
-
-        $denied = $this->authorizeAdmin();
-
-        if ($denied) {
-            return $denied;
-        }
-
-        $id = (string) $id;
-        $row = $this->findExpense($id);
-
-        if (!$row) {
-            return $this->fail('Admin expense not found.', 404);
-        }
-
-        if (!in_array(strtoupper((string) $row['status']), ['DRAFT', 'REJECTED'], true)) {
-            return $this->fail(
-                'Only draft or rejected expenses can be submitted.',
-                409
-            );
-        }
-
-        if (empty($row['attachment_id'])) {
-            return $this->fail(
-                'Attach the invoice before submitting this expense for Finance review.',
-                422
-            );
-        }
-
-        $this->db->transBegin();
-
-        $this->db->table('expenses')
-            ->where('id', $id)
-            ->where('expense_source', 'ADMIN')
-            ->whereIn('status', ['DRAFT', 'REJECTED'])
-            ->update([
-                'status' => 'SUBMITTED',
-                'submitted_by' => $this->userId(),
-                'submitted_at' => $this->now(),
-                'reviewed_by' => null,
-                'reviewed_at' => null,
-                'rejection_reason' => null,
-                'updated_at' => $this->now(),
-                'version' => ((int) ($row['version'] ?? 1)) + 1,
-            ]);
-
-        if (
-            $this->db->transStatus() === false ||
-            $this->db->affectedRows() !== 1
-        ) {
-            $this->db->transRollback();
-
-            return $this->fail(
-                'Expense status changed or submission failed. Refresh and try again.',
-                409
-            );
-        }
-
-        $this->addHistory(
-            $id,
-            'SUBMITTED',
-            'Submitted by Admin for Finance review'
-        );
-
-        if ($this->db->transStatus() === false) {
-            $this->db->transRollback();
-            return $this->fail('Could not submit expense.', 500);
-        }
-
-        $this->db->transCommit();
-
-        $updated = $this->findExpense($id);
-
-        return $updated
-            ? $this->respondJson($this->formatExpense($updated))
-            : $this->fail(
-                'Submitted expense could not be retrieved.',
-                500
-            );
+    
+/** POST /api/admin/expenses/{id}/submit */
+public function submit($id = null): ResponseInterface
+{
+    if (!$id) {
+        return $this->fail('Expense ID is required.', 400);
     }
+
+    $denied = $this->authorizeAdmin();
+
+    if ($denied) {
+        return $denied;
+    }
+
+    $id = (string) $id;
+    $row = $this->findExpense($id);
+
+    if (!$row) {
+        return $this->fail('Admin expense not found.', 404);
+    }
+
+    $status = strtoupper(trim((string) ($row['status'] ?? '')));
+
+    if (!in_array($status, ['DRAFT', 'REJECTED'], true)) {
+        return $this->fail(
+            'Only draft or rejected expenses can be submitted.',
+            409
+        );
+    }
+
+    /*
+     * STANDARD expenses require bank information.
+     *
+     * Payment reference is intentionally optional.
+     * Invoice/supporting attachment is optional for both
+     * STANDARD and CASUAL expenses.
+     */
+    $expenseCategory = strtoupper(trim((string) (
+        $row['expense_category'] ?? ''
+    )));
+
+    if (
+        $expenseCategory === 'STANDARD' &&
+        trim((string) ($row['bank'] ?? '')) === ''
+    ) {
+        return $this->fail(
+            'Bank information is required for Standard expenses.',
+            422
+        );
+    }
+
+    /*
+     * WHT attachment is mandatory only when WHT is enabled.
+     */
+    $whtEnabled = filter_var(
+        $row['wht_enabled'] ?? false,
+        FILTER_VALIDATE_BOOLEAN
+    );
+
+    if (
+        $whtEnabled &&
+        empty($row['wht_attachment_id'])
+    ) {
+        return $this->fail(
+            'Attach the WHT supporting document before submitting this expense.',
+            422
+        );
+    }
+
+    /*
+     * Invoice attachment is optional.
+     * Payment reference is optional.
+     *
+     * No validation is performed for either field here.
+     */
+
+    $this->db->transBegin();
+
+    $this->db->table('expenses')
+        ->where('id', $id)
+        ->where('expense_source', 'ADMIN')
+        ->whereIn('status', ['DRAFT', 'REJECTED'])
+        ->update([
+            'status' => 'SUBMITTED',
+            'submitted_by' => $this->userId(),
+            'submitted_at' => $this->now(),
+            'reviewed_by' => null,
+            'reviewed_at' => null,
+            'rejection_reason' => null,
+            'updated_at' => $this->now(),
+            'version' => ((int) ($row['version'] ?? 1)) + 1,
+        ]);
+
+    if (
+        $this->db->transStatus() === false ||
+        $this->db->affectedRows() !== 1
+    ) {
+        $this->db->transRollback();
+
+        return $this->fail(
+            'Expense status changed or submission failed. Refresh and try again.',
+            409
+        );
+    }
+
+    $this->addHistory(
+        $id,
+        'SUBMITTED',
+        'Submitted by Admin for Finance review'
+    );
+
+    if ($this->db->transStatus() === false) {
+        $this->db->transRollback();
+
+        return $this->fail(
+            'Could not submit expense.',
+            500
+        );
+    }
+
+    $this->db->transCommit();
+
+    $updated = $this->findExpense($id);
+
+    return $updated
+        ? $this->respondJson($this->formatExpense($updated))
+        : $this->fail(
+            'Submitted expense could not be retrieved.',
+            500
+        );
+}
+
 }
