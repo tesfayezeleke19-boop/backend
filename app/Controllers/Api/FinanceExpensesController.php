@@ -442,14 +442,15 @@ private function formatExpense(array $row): array
         }
 
         $vat = $vatEnabled
-            ? round($base * $vatRate, 2)
-            : 0.0;
+    ? round($base * $vatRate, 2)
+    : 0.0;
 
-        $wht = $whtEnabled
-            ? round(($base + $vat) * $whtRate, 2)
-            : 0.0;
+// WHT is always calculated on the amount BEFORE VAT.
+$wht = $whtEnabled
+    ? round($base * $whtRate, 2)
+    : 0.0;
 
-        $gross = round($base + $vat, 2);
+$gross = round($base + $vat, 2);
 
         return [
             'expense_date' => (string) $date,
